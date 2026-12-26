@@ -1,0 +1,11 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+    <meta charset="UTF-8">
+    <title>Mein eigener Webserver</title>
+</head>
+<body>
+    <h1>Mein eigener Webserver!</h1>
+    <p>Diese Website läuft auf meinem PC.</p>
+</body>
+</html>
