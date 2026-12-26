@@ -1,11 +1,399 @@
-<!DOCTYPE html>
-<html lang="de">
-<head>
-    <meta charset="UTF-8">
-    <title>Mein eigener Webserver</title>
-</head>
-<body>
-    <h1>Mein eigener Webserver!</h1>
-    <p>Diese Website läuft auf meinem PC.</p>
-</body>
-</html>
+const express = require('express');
+const http = require('http');
+const { Server } = require('socket.io');
+const path = require('path');
+
+const app = express();
+const server = http.createServer(app);
+const io = new Server(server);
+app.use(express.static(path.join(__dirname, 'public')));
+
+/* ===================== ROLLEN ===================== */
+const ROLES = {
+  werwolf:  { name:'Werwolf',          icon:'🐺', team:'wolf', desc:'Wählt gemeinsam nachts ein Opfer.' },
+  dorf:     { name:'Dorfbewohner',     icon:'🏠', team:'good', desc:'Keine Fähigkeit – aber deine Stimme zählt!' },
+  hexe:     { name:'Hexe',             icon:'🧪', team:'good', desc:'1 Heiltrank + 1 Gifttrank pro Spiel.' },
+  jaeger:   { name:'Jäger',            icon:'🔫', team:'good', desc:'Stirbst du, nimmst du jemanden mit.' },
+  seher:    { name:'Seher',            icon:'🔮', team:'good', desc:'1× pro Nacht: gut oder böse?' },
+  medium:   { name:'Medium',           icon:'👻', team:'good', desc:'Frage das Totenreich (Ja/Nein).' },
+  doktor:   { name:'Doktor',           icon:'💉', team:'good', desc:'Schützt pro Runde einen Spieler (auch sich selbst).' },
+  maedchen: { name:'Kleines Mädchen',  icon:'👧', team:'good', desc:'Keine Aktion nötig – sei einfach aufmerksam.' }
+};
+
+/* ===================== RAUM-ZUSTAND ===================== */
+const rooms = {};
+
+function makeCode(){ return Math.random().toString(36).substring(2,6).toUpperCase(); }
+function shuffle(a){
+  for(let i=a.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[a[i],a[j]]=[a[j],a[i]];}
+  return a;
+}
+function buildRolePool(n){
+  const pool = [];
+  const wolves = Math.max(1, Math.floor(n/3));
+  for(let i=0;i<wolves;i++) pool.push('werwolf');
+  const extras = ['seher','hexe','jaeger','doktor','medium','maedchen'];
+  shuffle(extras);
+  let remaining = n - wolves;
+  for(const ex of extras){
+    if(remaining<=0) break;
+    pool.push(ex); remaining--;
+  }
+  while(remaining-- > 0) pool.push('dorf');
+  return pool;
+}
+
+function newNight(){
+  return {
+    wolfVotes: {},          // socketId -> targetName
+    wolfTarget: null,       // gelocktes Opfer (fix, sobald alle Wölfe gestimmt haben)
+    wolfLocked: false,
+    doctor: null,
+    healUsed: null,
+    poisonUsed: null,
+    seerTarget: null,
+    seerLocked: {},         // socketId -> true
+    mediumQuestion: null,
+    mediumAnswer: null,
+    resolved: false
+  };
+}
+
+function createRoom(code, leaderId){
+  return {
+    code, leaderId, phase:'lobby',
+    players: [],
+    votes: {},
+    night: newNight(),
+    hexe: { heal:1, poison:1 },
+    jaegerShotPending: null,
+    winner: null,
+    log: []
+  };
+}
+
+/* ===================== HILFSFUNKTIONEN ===================== */
+function aliveWolves(room){
+  return room.players.filter(p=>p.alive && p.role==='werwolf');
+}
+
+// Prüft, ob alle lebenden Wölfe gestimmt haben; lockt ggf. das Ziel
+function tryLockWolfTarget(room){
+  const n = room.night;
+  if(n.wolfLocked) return;
+  const wolves = aliveWolves(room);
+  if(wolves.length === 0) return;
+  const allVoted = wolves.every(w=> n.wolfVotes[w.id]);
+  if(!allVoted) return;
+
+  // Mehrheit
+  const counts = {};
+  Object.values(n.wolfVotes).forEach(t=>{ counts[t] = (counts[t]||0)+1; });
+  const entries = Object.entries(counts).sort((a,b)=>b[1]-a[1]);
+  const max = entries[0][1];
+  const top = entries.filter(([,c])=>c===max).map(([name])=>name);
+  n.wolfTarget = top[Math.floor(Math.random()*top.length)];
+  n.wolfLocked = true;
+}
+
+function killPlayer(room, name){
+  const p = room.players.find(x=>x.name===name);
+  if(!p || !p.alive) return false;
+  p.alive = false;
+  room.log.push(`${name} ist gestorben.`);
+  return true;
+}
+
+/* ===================== SOCKET-LOGIK ===================== */
+io.on('connection', socket => {
+
+  socket.on('createRoom', ({ name }, cb) => {
+    if(!name?.trim()) return cb({error:'Name fehlt'});
+    const code = makeCode();
+    const room = createRoom(code, socket.id);
+    room.players.push({ id:socket.id, name:name.trim(), role:null, alive:true });
+    rooms[code] = room;
+    socket.join(code);
+    socket.data.room = code;
+    cb({ ok:true, code });
+    broadcastRoom(code);
+  });
+
+  socket.on('joinRoom', ({ code, name }, cb) => {
+    code = (code||'').trim().toUpperCase();
+    const room = rooms[code];
+    if(!room) return cb({error:'Raum nicht gefunden'});
+    if(!name?.trim()) return cb({error:'Name fehlt'});
+    if(room.players.some(p=>p.name.toLowerCase()===name.trim().toLowerCase()))
+      return cb({error:'Name bereits vergeben'});
+    if(room.phase !== 'lobby')
+      return cb({error:'Spiel läuft bereits'});
+    room.players.push({ id:socket.id, name:name.trim(), role:null, alive:true });
+    socket.join(code);
+    socket.data.room = code;
+    cb({ ok:true });
+    broadcastRoom(code);
+  });
+
+  /* --- Spiel starten --- */
+  socket.on('startGame', () => {
+    const room = rooms[socket.data.room];
+    if(!room || socket.id !== room.leaderId) return;
+    if(room.players.length < 5) return socket.emit('errorMsg','Mindestens 5 Spieler nötig');
+    const pool = shuffle(buildRolePool(room.players.length));
+    room.players.forEach((p,i)=>{ p.role = pool[i]; p.alive = true; });
+    room.phase = 'night';
+    room.night = newNight();
+    room.hexe = { heal:1, poison:1 };
+    room.votes = {};
+    room.jaegerShotPending = null;
+    room.winner = null;
+    broadcastRoom(room.code);
+  });
+
+  /* --- Spielleiter: Nacht auflösen --- */
+  socket.on('resolveNight', () => {
+    const room = rooms[socket.data.room];
+    if(!room || socket.id !== room.leaderId || room.phase !== 'night') return;
+
+    const n = room.night;
+    if(!n.wolfLocked) return socket.emit('errorMsg','Die Werwölfe haben noch nicht alle gewählt.');
+
+    const deaths = [];
+    if(n.wolfTarget){
+      const healed = n.healUsed === n.wolfTarget;
+      const docSaved = n.doctor === n.wolfTarget;
+      if(!healed && !docSaved) deaths.push(n.wolfTarget);
+    }
+    if(n.poisonUsed && !deaths.includes(n.poisonUsed)){
+      deaths.push(n.poisonUsed);
+    }
+
+    deaths.forEach(d=>killPlayer(room, d));
+
+    // Jäger gestorben?
+    const jaeger = room.players.find(p=>p.role==='jaeger');
+    if(jaeger && !jaeger.alive && deaths.includes(jaeger.name)){
+      room.jaegerShotPending = { jaegerName: jaeger.name };
+    }
+
+    n.resolved = true;
+    room.phase = 'day';
+    room.votes = {};
+
+    // KEIN Auto-Winner mehr – Spielleiter entscheidet!
+    broadcastRoom(room.code);
+  });
+
+  /* --- Spielleiter: Nacht starten --- */
+  socket.on('startNight', () => {
+    const room = rooms[socket.data.room];
+    if(!room || socket.id !== room.leaderId || room.phase !== 'day') return;
+    room.phase = 'night';
+    room.night = newNight();
+    room.votes = {};
+    broadcastRoom(room.code);
+  });
+
+  /* --- Spieler: Nachtaktion --- */
+  socket.on('nightAction', ({ action, target, question }) => {
+    const room = rooms[socket.data.room];
+    if(!room || room.phase !== 'night') return;
+    const me = room.players.find(p=>p.id===socket.id);
+    if(!me || !me.alive) return;
+    const n = room.night;
+
+    if(action==='wolf' && me.role==='werwolf'){
+      if(n.wolfLocked) return; // bereits gelocked
+      n.wolfVotes[me.id] = target;
+      tryLockWolfTarget(room);
+    }
+    if(action==='doctor' && me.role==='doktor'){
+      n.doctor = target;
+    }
+    if(action==='heal' && me.role==='hexe'){
+      if(room.hexe.heal > 0 && n.wolfLocked && target === n.wolfTarget){
+        n.healUsed = target;
+        room.hexe.heal--;
+      }
+    }
+    if(action==='poison' && me.role==='hexe'){
+      if(room.hexe.poison > 0){
+        n.poisonUsed = target;
+        room.hexe.poison--;
+      }
+    }
+    if(action==='seer' && me.role==='seher'){
+      if(n.seerLocked[me.id]) return;
+      n.seerTarget = target;
+      n.seerLocked[me.id] = true;
+      const tp = room.players.find(x=>x.name===target);
+      if(tp){
+        const isWolf = tp.role === 'werwolf';
+        socket.emit('seerResult', { target, isWolf });
+      }
+    }
+    if(action==='medium' && me.role==='medium'){
+      n.mediumQuestion = question;
+    }
+    broadcastRoom(room.code);
+  });
+
+  /* --- Spielleiter: Medium-Antwort --- */
+  socket.on('mediumAnswer', ({ answer }) => {
+    const room = rooms[socket.data.room];
+    if(!room || socket.id !== room.leaderId) return;
+    room.night.mediumAnswer = answer;
+    const medium = room.players.find(p=>p.role==='medium' && p.alive);
+    if(medium){
+      const sock = io.sockets.sockets.get(medium.id);
+      if(sock) sock.emit('mediumResult', { answer });
+    }
+    broadcastRoom(room.code);
+  });
+
+  /* --- Jäger-Schuss --- */
+  socket.on('jaegerShoot', ({ target }) => {
+    const room = rooms[socket.data.room];
+    if(!room || !room.jaegerShotPending) return;
+    const jaeger = room.players.find(p=>p.name===room.jaegerShotPending.jaegerName);
+    if(!jaeger || jaeger.id !== socket.id) return;
+    killPlayer(room, target);
+    room.jaegerShotPending = null;
+    broadcastRoom(room.code);
+  });
+
+  /* --- Tag-Abstimmung --- */
+  socket.on('vote', ({ target }) => {
+    const room = rooms[socket.data.room];
+    if(!room || room.phase !== 'day') return;
+    const me = room.players.find(p=>p.id===socket.id);
+    if(!me || !me.alive) return;
+    room.votes[socket.id] = target;
+    broadcastRoom(room.code);
+  });
+
+  /* --- Spielleiter: Hinrichten --- */
+  socket.on('executePlayer', ({ name }) => {
+    const room = rooms[socket.data.room];
+    if(!room || socket.id !== room.leaderId) return;
+    const p = room.players.find(x=>x.name===name);
+    if(!p || !p.alive) return;
+    killPlayer(room, name);
+    if(p.role === 'jaeger'){
+      room.jaegerShotPending = { jaegerName: p.name };
+    }
+    broadcastRoom(room.code);
+  });
+
+  /* --- Spielleiter: Spieler manuell töten --- */
+  socket.on('toggleAlive', ({ name }) => {
+    const room = rooms[socket.data.room];
+    if(!room || socket.id !== room.leaderId) return;
+    const p = room.players.find(x=>x.name===name);
+    if(p) p.alive = !p.alive;
+    broadcastRoom(room.code);
+  });
+
+  /* --- Spielleiter: Sieger setzen --- */
+  socket.on('setWinner', ({ winner }) => {
+    const room = rooms[socket.data.room];
+    if(!room || socket.id !== room.leaderId) return;
+    room.winner = winner; // 'dorf' | 'wolf' | null
+    broadcastRoom(room.code);
+  });
+
+  /* --- Spielleiter: Reset --- */
+  socket.on('resetGame', () => {
+    const room = rooms[socket.data.room];
+    if(!room || socket.id !== room.leaderId) return;
+    room.phase = 'lobby';
+    room.players.forEach(p=>{ p.role=null; p.alive=true; });
+    room.votes = {};
+    room.night = newNight();
+    room.hexe = { heal:1, poison:1 };
+    room.jaegerShotPending = null;
+    room.winner = null;
+    room.log = [];
+    broadcastRoom(room.code);
+  });
+
+  socket.on('disconnect', () => {
+    const code = socket.data.room;
+    const room = rooms[code];
+    if(!room) return;
+    if(room.phase === 'lobby'){
+      room.players = room.players.filter(p=>p.id!==socket.id);
+      if(room.players.length===0){ delete rooms[code]; return; }
+      if(room.leaderId===socket.id) room.leaderId = room.players[0].id;
+      broadcastRoom(code);
+    }
+  });
+});
+
+/* ===================== BROADCAST ===================== */
+function broadcastRoom(code){
+  const room = rooms[code];
+  if(!room) return;
+  const n = room.night;
+
+  const publicState = {
+    code: room.code,
+    phase: room.phase,
+    winner: room.winner,
+    leaderId: room.leaderId,
+    players: room.players.map(p=>({
+      name: p.name, alive: p.alive,
+      isLeader: p.id === room.leaderId
+    })),
+    votes: countVotes(room),
+    jaegerShotPending: room.jaegerShotPending,
+    hexeStatus: room.hexe,
+    wolfLocked: n.wolfLocked
+  };
+
+  io.to(code).emit('state', publicState);
+
+  room.players.forEach(p=>{
+    const sock = io.sockets.sockets.get(p.id);
+    if(!sock) return;
+
+    // Hexe sieht das Opfer nur, wenn es gelocked ist
+    const hexeSeesVictim = p.role === 'hexe' && p.alive && room.phase === 'night' && n.wolfLocked;
+
+    sock.emit('private', {
+      myRole: p.role,
+      myRoleInfo: p.role ? ROLES[p.role] : null,
+      isLeader: p.id === room.leaderId,
+      hexeStatus: room.hexe,
+      wolfVotesPublic: (p.role === 'werwolf')
+        ? Object.entries(n.wolfVotes).map(([id,t])=>{
+            const pl = room.players.find(x=>x.id===id);
+            return { voter: pl?.name || '?', target: t };
+          })
+        : null,
+      wolfLocked: n.wolfLocked,
+      hexeVictim: hexeSeesVictim ? n.wolfTarget : null,
+      seerLocked: n.seerLocked[p.id] || false,
+      leaderView: p.id === room.leaderId ? {
+        playersWithRoles: room.players.map(x=>({
+          name: x.name, role: x.role, alive: x.alive
+        })),
+        night: n,
+        log: room.log
+      } : null
+    });
+  });
+}
+
+function countVotes(room){
+  const counts = {};
+  Object.values(room.votes).forEach(t=>{ counts[t] = (counts[t]||0)+1; });
+  return counts;
+}
+
+/* ===================== START ===================== */
+const PORT = process.env.PORT || 3000;
+server.listen(PORT, () => {
+  console.log(`🐺 Werwolf läuft auf http://localhost:${PORT}`);
+});
